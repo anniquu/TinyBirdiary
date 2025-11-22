@@ -12,23 +12,21 @@
 #include "freertos/task.h"
 #include "include/ClassificationPostProcessor.hpp"
 #include "include/classification_category_name.hpp"
-#include "esp_camera.h"
 
 #include "sd_card.hpp"
 
 #include <dirent.h>
 #include <vector>
 #include <limits>
-
-#include "include/camera_pins.h"
+#include <cstdio>     // FILE, fopen, fprintf, etc.
+#include <cstdlib>    // malloc, free
+#include <cstdint>    // uint8_t
 
 // Support IDF 5.x
 #ifndef portTICK_RATE_MS
 #define portTICK_RATE_MS portTICK_PERIOD_MS
 #endif
 
-extern const uint8_t example_jpg_start[] asm("_binary_example_jpg_start");
-extern const uint8_t example_jpg_end[] asm("_binary_example_jpg_end");
 extern const uint8_t espdl_model[] asm("_binary_birdiary_v5_squeezenet_layerwise_equalization_2_10_2_espdl_start");
 static const char *model_path = (const char *)espdl_model;
 
@@ -46,7 +44,6 @@ static const dl::cls::result_t run_inference(dl::image::img_t &input_img) {
         return {};
     }
     model->minimize();
-    // ESP_ERROR_CHECK(model->test());
 
     // Add a small delay to ensure model is properly initialized
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -54,7 +51,9 @@ static const dl::cls::result_t run_inference(dl::image::img_t &input_img) {
     uint32_t t0, t1;
     float delta;
     t0 = esp_timer_get_time();
-    m_image_preprocessor = new dl::image::ImagePreprocessor(model, {123.675, 116.28, 103.53}, {58.395, 57.12, 57.375}, DL_IMAGE_CAP_RGB565_BIG_ENDIAN);
+
+    m_image_preprocessor = new dl::image::ImagePreprocessor(model, {123.675f, 116.28f, 103.53f}, {58.395f, 57.12f, 57.375f}, DL_IMAGE_CAP_RGB565_BIG_ENDIAN);
+
     if (!m_image_preprocessor) {
         ESP_LOGE("PREPROCESSOR", "Failed to create image preprocessor");
         delete model;
@@ -83,153 +82,252 @@ static const dl::cls::result_t run_inference(dl::image::img_t &input_img) {
         }
     }
 
-    // Free resources
-    if (m_image_preprocessor) {
-        delete m_image_preprocessor;
-        m_image_preprocessor = nullptr;
-    }
-    if (model) {
-        delete model;
-        model = nullptr;
-    }
+    delete m_image_preprocessor;
+    delete model;
 
     return best_result;
 }
 
-// Camera Module pin mapping
-static camera_config_t camera_config = {
-    .pin_pwdn = PWDN_GPIO_NUM,
-    .pin_reset = RESET_GPIO_NUM,
-    .pin_xclk = XCLK_GPIO_NUM,
-    .pin_sscb_sda = SIOD_GPIO_NUM,
-    .pin_sscb_scl = SIOC_GPIO_NUM,
 
-    .pin_d7 = Y9_GPIO_NUM,
-    .pin_d6 = Y8_GPIO_NUM,
-    .pin_d5 = Y7_GPIO_NUM,
-    .pin_d4 = Y6_GPIO_NUM,
-    .pin_d3 = Y5_GPIO_NUM,
-    .pin_d2 = Y4_GPIO_NUM,
-    .pin_d1 = Y3_GPIO_NUM,
-    .pin_d0 = Y2_GPIO_NUM,
+static std::vector<int> predict_sd_card_folder(const char *folder_path, const char *output_folder_name) {
+    int num_classes = sizeof(classification_cat_names) / sizeof(classification_cat_names[0]);
+    std::vector<int> class_counts(num_classes, 0);
 
-    .pin_vsync = VSYNC_GPIO_NUM,
-    .pin_href = HREF_GPIO_NUM,
-    .pin_pclk = PCLK_GPIO_NUM,
-
-    .xclk_freq_hz = 20000000, // XCLK 20MHz or 10MHz for OV2640 double FPS (Experimental)
-    .ledc_timer = LEDC_TIMER_0,
-    .ledc_channel = LEDC_CHANNEL_0,
-
-    .pixel_format = PIXFORMAT_RGB565, // PIXFORMAT_RGB565 , PIXFORMAT_JPEG
-    .frame_size = FRAMESIZE_QVGA,     // [<<320x240>> (QVGA, 4:3); FRAMESIZE_320X320, 240x176 (HQVGA, 15:11); 400x296 (CIF, 50:37)],FRAMESIZE_QVGA,FRAMESIZE_VGA
-
-    .jpeg_quality = 8, // 0-63 lower number means higher quality.  Reduce quality if stack overflow in cam_task
-    .fb_count = 2,     // if more than one, i2s runs in continuous mode. Use only with JPEG
-    .fb_location = CAMERA_FB_IN_PSRAM,
-    .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
-    .sccb_i2c_port = 0 // optional
-};
-
-static esp_err_t init_camera(void) {
-    // Initialize the camera
-    esp_err_t err = esp_camera_init(&camera_config);
-    if (err != ESP_OK) {
-        ESP_LOGE("CAM", "Camera Init Failed");
+    DIR *dir = opendir(folder_path);
+    if (!dir) {
+        ESP_LOGE("SD", "Failed to open folder: %s", folder_path);
+        return class_counts;
     }
-    return err;
+
+    // Output directory for classified images of this true class:
+    //   /sdcard/classified/<output_folder_name>
+    char out_dir_full[256];
+    snprintf(out_dir_full, sizeof(out_dir_full), "/sdcard/classified/%s", output_folder_name);
+    sdcard::create_dir("/sdcard/classified");
+    sdcard::create_dir(out_dir_full);
+
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        ESP_LOGI("HEAP", "Free heap at loop start: %lu bytes",
+                 esp_get_free_heap_size());
+
+        // Skip current and parent directory entries
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        // Build full file path
+        char input_filepath[512];
+        int ret = snprintf(input_filepath, sizeof(input_filepath), "%s/%s", folder_path, entry->d_name);
+        if (ret >= (int)sizeof(input_filepath)) {
+            ESP_LOGE("SD", "Filepath too long for: %s", entry->d_name);
+            continue;
+        }
+
+        // Check if it's a JPEG file
+        const char *ext = strrchr(entry->d_name, '.');
+        if (!ext || (strcasecmp(ext, ".jpg") != 0 && strcasecmp(ext, ".jpeg") != 0)) {
+            ESP_LOGW("SD", "Skipping non-JPEG file: %s", entry->d_name);
+            continue;
+        }
+
+        ESP_LOGI("SD", "Processing image: %s", entry->d_name);
+
+        // Read JPEG file manually
+        FILE *file = fopen(input_filepath, "rb");
+        if (!file) {
+            ESP_LOGE("SD", "Failed to open JPEG file: %s", entry->d_name);
+            continue;
+        }
+
+        // Get file size
+        fseek(file, 0, SEEK_END);
+        long file_size = ftell(file);
+        fseek(file, 0, SEEK_SET);
+
+        if (file_size <= 0) {
+            ESP_LOGE("SD", "Invalid file size for: %s", entry->d_name);
+            fclose(file);
+            continue;
+        }
+
+        // Allocate memory and read file
+        uint8_t *jpeg_data = static_cast<uint8_t*>(malloc(file_size));
+        if (!jpeg_data) {
+            ESP_LOGE("SD", "Failed to allocate memory for JPEG data: %s", entry->d_name);
+            fclose(file);
+            continue;
+        }
+
+        size_t bytes_read = fread(jpeg_data, 1, file_size, file);
+        fclose(file);
+
+        if (bytes_read != (size_t)file_size) {
+            ESP_LOGE("SD", "Failed to read complete JPEG file: %s", entry->d_name);
+            free(jpeg_data);
+            continue;
+        }
+
+        // Create JPEG structure
+        dl::image::jpeg_img_t jpeg_img;
+        jpeg_img.data = jpeg_data;
+        jpeg_img.width = 224;
+        jpeg_img.height = 224;
+        jpeg_img.data_size = file_size;
+
+        // Convert JPEG to RGB888
+        dl::image::img_t img{};
+        img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB888;
+
+        esp_err_t decode_err = dl::image::sw_decode_jpeg(jpeg_img, img, true);
+
+
+        // Free JPEG data
+        free(jpeg_img.data);
+        jpeg_img.data = nullptr;
+
+        if (decode_err != ESP_OK) {
+            ESP_LOGE("SD", "Failed to decode JPEG: %s", entry->d_name);
+            continue;
+        }
+
+        // Run inference on image
+        const auto best = run_inference(img);
+        if (best.cat_name) {
+            ESP_LOGI("CLS", "Best: %s (score: %f) for image: %s", best.cat_name, best.score, entry->d_name);
+        }
+
+        // Find predicted class index
+        int pred_idx = -1;
+        for (int i = 0; i < num_classes; ++i) {
+            if (best.cat_name &&
+                strcmp(best.cat_name, classification_cat_names[i]) == 0) {
+                pred_idx = i;
+                break;
+            }
+        }
+        if (pred_idx >= 0) {
+            class_counts[pred_idx]++;
+        }
+
+        // Save classified JPEG to /sdcard/classified/<output_folder_name>
+        if (!sdcard::save_classified_jpeg(img, best, out_dir_full)) {
+            ESP_LOGE("SD", "Failed to save classified JPEG for %s", entry->d_name);
+        }
+
+        // Free decoded image data
+        if (img.data) {
+            free(img.data);
+            img.data = nullptr;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1)); // Yield for watchdog to do other stuff
+    }
+
+    closedir(dir);
+    return class_counts;
 }
 
-static bool capture_image(dl::image::img_t &output_img) {
-    ESP_LOGI("CAM", "Taking picture...");
-    camera_fb_t *pic = esp_camera_fb_get();
-    if (!pic) {
-        ESP_LOGE("CAM", "Failed to capture image");
-        return false;
-    }
 
-    // Use pic->buf to access the image
-    ESP_LOGI("CAM", "Picture taken! Its size was: %zu bytes", pic->len);
-    ESP_LOGW("image_dim", "Height: %d, Width: %d, Len: %zu", pic->height, pic->width, pic->len);
-
-    // Allocate memory and copy the image data before returning the frame buffer
-    output_img.height = pic->height;
-    output_img.width = pic->width;
-    output_img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565;
-
-    // Allocate memory for the image data
-    output_img.data = malloc(pic->len);
-    if (!output_img.data) {
-        ESP_LOGE("MEM", "Memory allocation failed");
-        esp_camera_fb_return(pic);
-        return false;
-    }
-
-    // Copy the image data
-    memcpy(output_img.data, pic->buf, pic->len);
-
-    esp_camera_fb_return(pic);
-    return true;
-}
-
-
-extern "C" void app_main(void) {
+static void classification_task(void *pvParameters) {
     ESP_LOGI("SD", "Mounting SD card...");
     bool mounted = sdcard::init();
     if (!mounted) {
         ESP_LOGE("SD", "SD card init/mount failed");
+        vTaskDelete(nullptr);
         return;
     }
 
-    if (ESP_OK != init_camera()) {
-        ESP_LOGE("APP", "Camera initialization failed");
+    // Check if there is a folder called "to_classify" on the SD card (also make sure to add classes folders here)
+    const char *to_classify_path = "/sdcard/to_classify";
+
+    DIR *root_dir = opendir(to_classify_path);
+    if (!root_dir) {
+        ESP_LOGI("SD", "No to_classify folder found, skipping batch processing");
+        vTaskDelete(nullptr);
         return;
     }
-    
-    const char *out_dir = "/sdcard/classification";
-    sdcard::create_dir(out_dir);
+    closedir(root_dir);
 
-    while (true) {
-        ESP_LOGI("MEM", "Free heap at start of loop: %lu bytes", esp_get_free_heap_size());
+    ESP_LOGI("SD", "Found to_classify folder, processing images...");
 
-        dl::image::img_t img;
-        if (!capture_image(img)) {
-            ESP_LOGE("CAM", "Could not take picture");
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            return;
-        }
+    sdcard::create_dir("/sdcard/classified");
 
-        // Convert RGB565 (camera) → RGB888 (needed for inference)
-        dl::image::img_t rgb888_img;
-        rgb888_img.height = img.height;
-        rgb888_img.width = img.width;
-        rgb888_img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB888;
-        rgb888_img.data = malloc(img.height * img.width * 3);
-        if (!rgb888_img.data) {
-            ESP_LOGE("MEM", "Failed to allocate RGB888 buffer");
-            free(img.data);
-            continue;
-        }
+    int num_classes = sizeof(classification_cat_names) / sizeof(classification_cat_names[0]);
+    std::vector<std::vector<int>> confusion_matrix(num_classes, std::vector<int>(num_classes, 0));
 
-        dl::image::convert_img(img, rgb888_img, 0, nullptr, {});
+    for (int true_idx = 0; true_idx < num_classes; ++true_idx) {
+        const char *cat_name = classification_cat_names[true_idx];
 
-        // Free camera frame buffer
-        free(img.data);
+        char class_path[256];
+        snprintf(class_path, sizeof(class_path), "%s/%s", to_classify_path, cat_name);
 
-        // --- Run inference directly on captured image ---
-        const auto best = run_inference(rgb888_img);
-        if (best.cat_name) {
-            ESP_LOGI("INF", "Prediction: %s (score: %.4f)", best.cat_name, best.score);
+        DIR *class_dir = opendir(class_path);
+        if (class_dir) {
+            closedir(class_dir);
+            std::vector<int> predictions = predict_sd_card_folder(class_path, cat_name);
+
+            ESP_LOGI("CLS", "Predictions for class %s:", cat_name);
+            for (int pred_idx = 0; pred_idx < num_classes; ++pred_idx) {
+                ESP_LOGI("CLS", "  %s: %d", classification_cat_names[pred_idx], predictions[pred_idx]);
+                confusion_matrix[true_idx][pred_idx] = predictions[pred_idx];
+            }
         } else {
-            ESP_LOGW("INF", "No valid prediction");
+            ESP_LOGW("SD", "No directory for class %s (path: %s)", cat_name, class_path);
         }
-        
-        if (!sdcard::save_classified_jpeg(rgb888_img, best, out_dir)) {
-            ESP_LOGE("SD", "Failed to save classified JPEG");
+    }
+
+    ESP_LOGI("SD", "Finished processing all folders in to_classify folder");
+
+    // Write confusion matrix to txt file
+    FILE *cm_file = fopen("/sdcard/confusion_matrix.txt", "w");
+    if (cm_file) {
+        fprintf(cm_file, "Confusion Matrix\n\n");
+        fprintf(cm_file, "                  Predicted\n");
+        fprintf(cm_file, "                  ");
+        for (int i = 0; i < num_classes; ++i)
+            fprintf(cm_file, "%12s", classification_cat_names[i]);
+        fprintf(cm_file, "\n");
+        for (int i = 0; i < num_classes; ++i) {
+            fprintf(cm_file, "Actual %13s", classification_cat_names[i]);
+            for (int j = 0; j < num_classes; ++j) {
+                fprintf(cm_file, "%12d", confusion_matrix[i][j]);
+            }
+            fprintf(cm_file, "\n");
         }
+        // overall accuracy
+        int total = 0, correct = 0;
+        for (int i = 0; i < num_classes; ++i) {
+            for (int j = 0; j < num_classes; ++j) {
+                total += confusion_matrix[i][j];
+                if (i == j)
+                    correct += confusion_matrix[i][j];
+            }
+        }
+        float accuracy = (total > 0) ? ((float)correct / total) : 0.0f;
+        fprintf(cm_file, "\nOverall Accuracy: %.2f%%\n", accuracy * 100.0f);
+        fclose(cm_file);
+        ESP_LOGI("SD", "Confusion matrix written to /sdcard/confusion_matrix.txt");
+    } else {
+        ESP_LOGE("SD", "Failed to write confusion matrix to /sdcard/confusion_matrix.txt");
+    }
 
-        free(rgb888_img.data);
+    ESP_LOGI("APP", "Classification finished!");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+}
 
-        vTaskDelay(pdMS_TO_TICKS(2000));
+extern "C" void app_main(void) {
+    const uint32_t stack_words = 8192;
+
+    BaseType_t ok = xTaskCreate(
+        classification_task,
+        "cls_task",
+        stack_words,
+        nullptr,
+        5,          // priority
+        nullptr
+    );
+
+    if (ok != pdPASS) {
+        ESP_LOGE("APP", "Failed to create classification_task");
     }
 }
